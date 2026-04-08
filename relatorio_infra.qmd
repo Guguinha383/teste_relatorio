@@ -1,0 +1,499 @@
+---
+title: "Projeções de Demanda de Infraestrutura de Transporte — Brasil 2030–2050"
+subtitle: "Análise de Fluxos de Carga por Produto, Estado e Mesorregião"
+author: "Gustavo Araújo"
+date: today
+lang: pt-BR
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    toc-title: "Sumário"
+    code-fold: true
+    code-summary: "Ver código"
+    self-contained: true
+    fig-width: 10
+    fig-height: 6
+    number-sections: true
+    highlight-style: github
+    css: style.qmd.css
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import gdown, os
+from IPython.display import display, HTML
+import warnings
+warnings.filterwarnings('ignore')
+
+FILE_ID  = '1AZQ2guF-2mSBqemAvQoWZXyNVHeyHTY4'
+FILENAME = 'infra_final.csv.gz'
+
+if not os.path.exists(FILENAME):
+    gdown.download(f'https://drive.google.com/uc?id={FILE_ID}', FILENAME, quiet=True)
+
+infra = pd.read_csv(FILENAME, sep=',', compression='gzip')
+infra['cenario'] = infra['cenario'].map({'base': 'Base', 'transformador': 'Otimista'})
+infra['milhoes_ton'] = (infra['toneladas'] / 1_000_000).round(4)
+
+# Normaliza nome de produto longo
+infra['macro_produto'] = infra['macro_produto'].replace({
+    'Embalagens plásticas, botijões para gás, pallets de madeira e garrafas de vidro':
+    'Embalagens e Recipientes'
+})
+
+# Mesoregião — detecta coluna automaticamente
+meso_orig_col = next((c for c in infra.columns if 'meso' in c.lower() and 'orig' in c.lower()), None)
+meso_dest_col = next((c for c in infra.columns if 'meso' in c.lower() and 'dest' in c.lower()), None)
+has_meso = (meso_orig_col is not None) and (meso_dest_col is not None)
+
+COLORS = {
+    'Base 2030':     '#4f98a3',
+    'Otimista 2030': '#a3d4d8',
+    'Base 2050':     '#e8af34',
+    'Otimista 2050': '#f5d78e',
+}
+TEAL    = '#4f98a3'
+GOLD    = '#e8af34'
+ORANGE  = '#f0763a'
+PURPLE  = '#9b59b6'
+
+def fmt_mi(v): return f"{v:,.1f}"
+
+# ── Agregações base ────────────────────────────────────────────────────────────
+prod = (infra.groupby(['macro_produto','Ano','cenario'])['toneladas'].sum()
+        .reset_index().rename(columns={'macro_produto':'Produto','toneladas':'toneladas'}))
+prod['Mi.Ton'] = (prod['toneladas'] / 1e6).round(2)
+
+resumo = prod.groupby(['Ano','cenario'])['Mi.Ton'].sum().reset_index()
+
+# KPIs
+def kpi(ano, cen):
+    return resumo.loc[(resumo['Ano']==ano)&(resumo['cenario']==cen),'Mi.Ton'].values[0]
+
+tb30, to30 = kpi(2030,'Base'), kpi(2030,'Otimista')
+tb50, to50 = kpi(2050,'Base'), kpi(2050,'Otimista')
+cresc_b  = (tb50 - tb30) / tb30 * 100
+cresc_o  = (to50 - to30) / to30 * 100
+cagr_b   = ((tb50/tb30)**(1/20) - 1)*100
+cagr_o   = ((to50/to30)**(1/20) - 1)*100
+
+# ── UF ─────────────────────────────────────────────────────────────────────────
+uf_od = (infra.groupby(['nome_uf_origem','nome_uf_destino','Ano','cenario'])
+         ['milhoes_ton'].sum().reset_index())
+
+top_uf_orig = (infra.groupby(['nome_uf_origem','Ano','cenario'])
+               ['milhoes_ton'].sum().reset_index())
+top_uf_dest = (infra.groupby(['nome_uf_destino','Ano','cenario'])
+               ['milhoes_ton'].sum().reset_index())
+
+prod_uf_orig = (infra.groupby(['nome_uf_origem','macro_produto','Ano','cenario'])
+                ['toneladas'].sum().reset_index())
+
+# Top rotas OD (UF-UF)
+rotas_uf = (uf_od.copy()
+            .rename(columns={'nome_uf_origem':'Origem','nome_uf_destino':'Destino',
+                             'milhoes_ton':'Mi.Ton'}))
+
+# ── Mesorregião ────────────────────────────────────────────────────────────────
+if has_meso:
+    meso_od = (infra.groupby([meso_orig_col, meso_dest_col,'Ano','cenario'])
+               ['milhoes_ton'].sum().reset_index()
+               .rename(columns={meso_orig_col:'Meso_Orig', meso_dest_col:'Meso_Dest'}))
+    top_meso_orig = (infra.groupby([meso_orig_col,'Ano','cenario'])
+                    ['milhoes_ton'].sum().reset_index()
+                    .rename(columns={meso_orig_col:'Mesorregiao'}))
+    top_meso_dest = (infra.groupby([meso_dest_col,'Ano','cenario'])
+                    ['milhoes_ton'].sum().reset_index()
+                    .rename(columns={meso_dest_col:'Mesorregiao'}))
+```
+
+## Introdução
+
+Este relatório apresenta as **projeções de demanda por transporte de carga** para o Brasil nos horizontes de **2030** e **2050**, com base nos dados do Plano de Infraestrutura de Transporte (PIT). São analisados dois cenários prospectivos:
+
+- **Base (Referência):** trajetória de crescimento conservadora, alinhada às tendências históricas recentes;
+- **Otimista (Transformador):** cenário com aceleração do crescimento econômico, expansão produtiva e maturação de investimentos em infraestrutura.
+
+A análise cobre os principais **produtos transportados**, os **estados** e **mesorregiões** de origem e destino, bem como as **rotas de maior relevância** logística.
+
+---
+
+## Indicadores Gerais {#sec-kpis}
+
+```{python}
+#| label: kpis-table
+kpi_df = pd.DataFrame({
+    'Indicador': [
+        'Volume Total 2030', 'Volume Total 2050',
+        'Crescimento 2030→2050', 'CAGR (2030–2050)'
+    ],
+    'Cenário Base': [
+        f"{tb30:,.1f} Mi.Ton", f"{tb50:,.1f} Mi.Ton",
+        f"+{cresc_b:.1f}%",    f"{cagr_b:.2f}% a.a."
+    ],
+    'Cenário Otimista': [
+        f"{to30:,.1f} Mi.Ton", f"{to50:,.1f} Mi.Ton",
+        f"+{cresc_o:.1f}%",    f"{cagr_o:.2f}% a.a."
+    ]
+})
+display(HTML(kpi_df.to_html(index=False, classes='table table-striped table-sm',
+                             border=0)))
+```
+
+O cenário Otimista projeta um volume **`{python} fmt_mi(to50 - tb50)` Mi.Ton adicional** em 2050 em relação ao Base, evidenciando a importância dos investimentos em infraestrutura para captura da demanda potencial.
+
+```{python}
+#| label: fig-evolucao-cenarios
+#| fig-cap: "Evolução do volume total projetado por cenário (2030 e 2050)"
+anos  = [2030, 2050]
+vbase = [tb30, tb50]
+voti  = [to30, to50]
+
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=anos, y=vbase, mode='lines+markers+text',
+    name='Base', line=dict(color=TEAL, width=3),
+    marker=dict(size=10),
+    text=[f"{v:,.1f}" for v in vbase], textposition='top left'))
+fig.add_trace(go.Scatter(x=anos, y=voti, mode='lines+markers+text',
+    name='Otimista', line=dict(color=GOLD, width=3, dash='dash'),
+    marker=dict(size=10),
+    text=[f"{v:,.1f}" for v in voti], textposition='top right'))
+fig.update_layout(
+    xaxis=dict(tickvals=[2030,2050], title='Ano'),
+    yaxis=dict(title='Milhões de Toneladas'),
+    legend=dict(orientation='h', yanchor='bottom', y=1.02),
+    template='plotly_white', height=380,
+    margin=dict(l=20,r=20,t=20,b=40))
+fig.show()
+```
+
+---
+
+## Análise por Produto {#sec-produtos}
+
+```{python}
+#| label: fig-top-produtos
+#| fig-cap: "Top 10 macro-produtos por volume acumulado (2030 e 2050, ambos os cenários)"
+top10 = (prod.groupby('Produto')['Mi.Ton'].sum().nlargest(10).index)
+df10  = prod[prod['Produto'].isin(top10)].copy()
+
+b30df = df10[(df10['Ano']==2030)&(df10['cenario']=='Base')]
+o30df = df10[(df10['Ano']==2030)&(df10['cenario']=='Otimista')]
+b50df = df10[(df10['Ano']==2050)&(df10['cenario']=='Base')]
+o50df = df10[(df10['Ano']==2050)&(df10['cenario']=='Otimista')]
+
+m30 = b30df.merge(o30df, on='Produto', suffixes=('_b','_o'))
+m50 = b50df.merge(b50df, on='Produto', suffixes=('_b','_o'))
+m30['diff'] = m30['Mi.Ton_o'] - m30['Mi.Ton_b']
+m50['diff'] = 0
+
+ordem = (df10.groupby('Produto')['Mi.Ton'].sum()
+         .sort_values(ascending=False).index.tolist())
+
+fig = go.Figure()
+fig.add_trace(go.Bar(name='Base 2030', x=b30df.set_index('Produto').reindex(ordem)['Mi.Ton'],
+    y=ordem, orientation='h', marker_color=TEAL,
+    hovertemplate='%{y}<br>Base 2030: %{x:.1f} Mi.Ton<extra></extra>'))
+fig.add_trace(go.Bar(name='Base 2050', x=b50df.set_index('Produto').reindex(ordem)['Mi.Ton'],
+    y=ordem, orientation='h', marker_color=GOLD,
+    hovertemplate='%{y}<br>Base 2050: %{x:.1f} Mi.Ton<extra></extra>'))
+fig.add_trace(go.Bar(name='Otimista 2030', x=o30df.set_index('Produto').reindex(ordem)['Mi.Ton'],
+    y=ordem, orientation='h', marker_color='#a3d4d8', visible='legendonly',
+    hovertemplate='%{y}<br>Otimista 2030: %{x:.1f} Mi.Ton<extra></extra>'))
+fig.update_layout(barmode='group', template='plotly_white', height=520,
+    legend=dict(orientation='h', yanchor='bottom', y=1.02),
+    xaxis_title='Milhões de Toneladas',
+    margin=dict(l=10,r=10,t=20,b=10))
+fig.show()
+```
+
+```{python}
+#| label: tbl-participacao-produto
+#| tbl-cap: "Participação relativa dos macro-produtos no cenário Base — 2030 e 2050"
+def pct_table(ano):
+    d = prod[(prod['Ano']==ano)&(prod['cenario']=='Base')].copy()
+    total = d['Mi.Ton'].sum()
+    d['Part. (%)'] = (d['Mi.Ton']/total*100).round(1)
+    d = d.sort_values('Mi.Ton', ascending=False).head(10)
+    d['Mi.Ton'] = d['Mi.Ton'].apply(lambda x: f"{x:,.1f}")
+    return d[['Produto','Mi.Ton','Part. (%)']].reset_index(drop=True)
+
+p30 = pct_table(2030).rename(columns={'Mi.Ton':'Mi.Ton 2030','Part. (%)':'Part.% 2030'})
+p50 = pct_table(2050).rename(columns={'Mi.Ton':'Mi.Ton 2050','Part. (%)':'Part.% 2050'})
+merged = p30.merge(p50, on='Produto', how='outer').fillna('—')
+display(HTML(merged.to_html(index=False, classes='table table-striped table-sm', border=0)))
+```
+
+---
+
+## Análise de Origem e Destino por Estado (UF) {#sec-uf}
+
+### Fluxo Interestadual — Matriz OD
+
+```{python}
+#| label: fig-heatmap-uf-2030
+#| fig-cap: "Matriz Origem × Destino por Estado — Cenário Base, 2030 (Mi.Ton)"
+def heatmap_uf(ano, cenario):
+    d = uf_od[(uf_od['Ano']==ano)&(uf_od['cenario']==cenario)]
+    mat = pd.pivot_table(d, values='milhoes_ton',
+                         index='nome_uf_origem', columns='nome_uf_destino',
+                         aggfunc='sum', fill_value=0).round(2)
+    fig = px.imshow(mat, text_auto='.1f', aspect='auto',
+                    color_continuous_scale='Teal',
+                    labels={'x':'Destino','y':'Origem','color':'Mi.Ton'})
+    fig.update_layout(template='plotly_white', height=620,
+                      title=f'Matriz OD Estadual — {cenario} {ano}',
+                      coloraxis_colorbar=dict(title='Mi.Ton'),
+                      margin=dict(l=10,r=10,t=50,b=10),
+                      xaxis=dict(tickangle=45))
+    return fig
+
+heatmap_uf(2030, 'Base').show()
+```
+
+```{python}
+#| label: fig-heatmap-uf-2050
+#| fig-cap: "Matriz Origem × Destino por Estado — Cenário Base, 2050 (Mi.Ton)"
+heatmap_uf(2050, 'Base').show()
+```
+
+### Principais Estados de Origem
+
+```{python}
+#| label: fig-top-uf-origem
+#| fig-cap: "Top 15 estados de origem por volume — Base vs Otimista, 2030 e 2050"
+fig = make_subplots(rows=1, cols=2,
+    subplot_titles=['2030','2050'])
+
+for col_i, ano in enumerate([2030, 2050], 1):
+    db = (top_uf_orig[(top_uf_orig['Ano']==ano)&(top_uf_orig['cenario']=='Base')]
+          .nlargest(15,'milhoes_ton').sort_values('milhoes_ton'))
+    do = (top_uf_orig[(top_uf_orig['Ano']==ano)&(top_uf_orig['cenario']=='Otimista')]
+          .set_index('nome_uf_origem')['milhoes_ton'])
+
+    fig.add_trace(go.Bar(
+        x=db['milhoes_ton'], y=db['nome_uf_origem'], orientation='h',
+        name=f'Base {ano}', marker_color=TEAL if ano==2030 else GOLD,
+        showlegend=(col_i==1),
+        hovertemplate='%{y}<br>%{x:.1f} Mi.Ton<extra></extra>'
+    ), row=1, col=col_i)
+
+fig.update_layout(template='plotly_white', height=500,
+    barmode='group', legend=dict(orientation='h',yanchor='bottom',y=1.02),
+    margin=dict(l=10,r=10,t=50,b=10))
+fig.update_xaxes(title_text='Milhões de Ton.')
+fig.show()
+```
+
+### Principais Estados de Destino
+
+```{python}
+#| label: fig-top-uf-destino
+#| fig-cap: "Top 15 estados de destino por volume — Base, 2030 e 2050"
+fig = make_subplots(rows=1, cols=2, subplot_titles=['2030','2050'])
+
+for col_i, ano in enumerate([2030, 2050], 1):
+    db = (top_uf_dest[(top_uf_dest['Ano']==ano)&(top_uf_dest['cenario']=='Base')]
+          .nlargest(15,'milhoes_ton').sort_values('milhoes_ton'))
+    fig.add_trace(go.Bar(
+        x=db['milhoes_ton'], y=db['nome_uf_destino'], orientation='h',
+        name=f'Destino Base {ano}', marker_color=ORANGE if ano==2030 else PURPLE,
+        showlegend=True,
+        hovertemplate='%{y}<br>%{x:.1f} Mi.Ton<extra></extra>'
+    ), row=1, col=col_i)
+
+fig.update_layout(template='plotly_white', height=500,
+    barmode='group', legend=dict(orientation='h',yanchor='bottom',y=1.02),
+    margin=dict(l=10,r=10,t=50,b=10))
+fig.update_xaxes(title_text='Milhões de Ton.')
+fig.show()
+```
+
+### Principais Produtos por Estado de Origem
+
+```{python}
+#| label: tbl-top-prod-uf
+#| tbl-cap: "Top 3 produtos por estado de origem (Cenário Base, 2030)"
+top3_uf = (
+    prod_uf_orig[(prod_uf_orig['Ano']==2030)&(prod_uf_orig['cenario']=='Base')]
+    .sort_values(['nome_uf_origem','toneladas'], ascending=[True,False])
+    .groupby('nome_uf_origem').head(3)
+    .copy()
+)
+top3_uf['Mi.Ton'] = (top3_uf['toneladas']/1e6).round(2)
+top3_uf['Rank'] = top3_uf.groupby('nome_uf_origem').cumcount()+1
+pivot_prod = top3_uf.pivot_table(
+    index='nome_uf_origem', columns='Rank',
+    values='macro_produto', aggfunc='first'
+).reset_index()
+pivot_prod.columns = ['Estado','1º Produto','2º Produto','3º Produto']
+display(HTML(pivot_prod.to_html(index=False, classes='table table-striped table-sm', border=0)))
+```
+
+---
+
+## Análise por Mesorregião {#sec-meso}
+
+```{python}
+#| label: meso-check
+if not has_meso:
+    display(HTML("""
+    <div style="background:#fff3cd;border-left:4px solid #e8af34;padding:12px 16px;border-radius:4px;">
+    <strong>⚠️ Colunas de mesorregião não identificadas no dataset.</strong><br>
+    A análise em nível de mesorregião requer colunas como
+    <code>mesorregiao_origem</code> e <code>mesorregiao_destino</code>.
+    Caso o dado seja enriquecido com o código IBGE dos municípios, é possível
+    derivar a mesorregião via <em>join</em> com a tabela de municípios do IBGE
+    (<code>ibge_municipios.csv</code>).
+    </div>
+    """))
+```
+
+```{python}
+#| label: fig-heatmap-meso
+#| eval: !expr has_meso
+if has_meso:
+    d = meso_od[(meso_od['Ano']==2030)&(meso_od['cenario']=='Base')]
+    mat = pd.pivot_table(d, values='milhoes_ton',
+                         index='Meso_Orig', columns='Meso_Dest',
+                         aggfunc='sum', fill_value=0).round(2)
+    fig = px.imshow(mat, text_auto='.1f', aspect='auto',
+                    color_continuous_scale='Oranges',
+                    labels={'x':'Destino','y':'Origem','color':'Mi.Ton'},
+                    title='Matriz OD por Mesorregião — Base 2030')
+    fig.update_layout(template='plotly_white', height=700,
+                      xaxis=dict(tickangle=45),
+                      margin=dict(l=10,r=10,t=50,b=10))
+    fig.show()
+```
+
+```{python}
+#| label: fig-top-meso
+#| eval: !expr has_meso
+if has_meso:
+    fig = make_subplots(rows=1, cols=2,
+        subplot_titles=['Top 15 Origens','Top 15 Destinos'])
+
+    mo = (top_meso_orig[(top_meso_orig['Ano']==2030)&(top_meso_orig['cenario']=='Base')]
+          .nlargest(15,'milhoes_ton').sort_values('milhoes_ton'))
+    md = (top_meso_dest[(top_meso_dest['Ano']==2030)&(top_meso_dest['cenario']=='Base')]
+          .nlargest(15,'milhoes_ton').sort_values('milhoes_ton'))
+
+    fig.add_trace(go.Bar(x=mo['milhoes_ton'], y=mo['Mesorregiao'],
+        orientation='h', marker_color=TEAL, name='Origens',
+        hovertemplate='%{y}<br>%{x:.1f} Mi.Ton<extra></extra>'), row=1, col=1)
+    fig.add_trace(go.Bar(x=md['milhoes_ton'], y=md['Mesorregiao'],
+        orientation='h', marker_color=ORANGE, name='Destinos',
+        hovertemplate='%{y}<br>%{x:.1f} Mi.Ton<extra></extra>'), row=1, col=2)
+
+    fig.update_layout(template='plotly_white', height=520,
+        legend=dict(orientation='h',yanchor='bottom',y=1.02),
+        margin=dict(l=10,r=10,t=50,b=10))
+    fig.update_xaxes(title_text='Milhões de Ton.')
+    fig.show()
+```
+
+---
+
+## Principais Rotas (Pares OD Estaduais) {#sec-rotas}
+
+```{python}
+#| label: tbl-top-rotas-2030
+#| tbl-cap: "Top 20 rotas OD interestadual — Cenário Base, 2030"
+rotas_b30 = (
+    uf_od[(uf_od['Ano']==2030)&(uf_od['cenario']=='Base')]
+    .rename(columns={'nome_uf_origem':'Origem','nome_uf_destino':'Destino','milhoes_ton':'Mi.Ton'})
+    .sort_values('Mi.Ton', ascending=False)
+    .head(20)
+    .reset_index(drop=True)
+)
+rotas_b30.index += 1
+rotas_b30['Mi.Ton'] = rotas_b30['Mi.Ton'].apply(lambda x: f"{x:,.2f}")
+rotas_b30 = rotas_b30.drop(columns=['Ano','cenario'])
+display(HTML(rotas_b30.to_html(classes='table table-striped table-sm', border=0)))
+```
+
+```{python}
+#| label: fig-treemap-rotas
+#| fig-cap: "Treemap das principais rotas OD estaduais — Base, 2030"
+d = (uf_od[(uf_od['Ano']==2030)&(uf_od['cenario']=='Base')]
+     .nlargest(30,'milhoes_ton').copy())
+d['Rota'] = d['nome_uf_origem'] + ' → ' + d['nome_uf_destino']
+fig = px.treemap(d, path=['nome_uf_origem','Rota'],
+                 values='milhoes_ton',
+                 color='milhoes_ton',
+                 color_continuous_scale='Teal',
+                 labels={'milhoes_ton':'Mi.Ton'},
+                 title='Top 30 Rotas OD Estaduais — Base 2030')
+fig.update_layout(template='plotly_white', height=520,
+                  margin=dict(l=10,r=10,t=50,b=10))
+fig.show()
+```
+
+```{python}
+#| label: tbl-top-rotas-2050
+#| tbl-cap: "Top 20 rotas OD interestadual — Cenário Base, 2050"
+rotas_b50 = (
+    uf_od[(uf_od['Ano']==2050)&(uf_od['cenario']=='Base')]
+    .rename(columns={'nome_uf_origem':'Origem','nome_uf_destino':'Destino','milhoes_ton':'Mi.Ton'})
+    .sort_values('Mi.Ton', ascending=False)
+    .head(20)
+    .reset_index(drop=True)
+)
+rotas_b50.index += 1
+rotas_b50['Mi.Ton'] = rotas_b50['Mi.Ton'].apply(lambda x: f"{x:,.2f}")
+rotas_b50 = rotas_b50.drop(columns=['Ano','cenario'])
+display(HTML(rotas_b50.to_html(classes='table table-striped table-sm', border=0)))
+```
+
+### Variação de Volume por Rota (2030 → 2050)
+
+```{python}
+#| label: fig-variacao-rotas
+#| fig-cap: "Top 15 rotas com maior crescimento absoluto de volume (Base 2030→2050)"
+r30 = (uf_od[(uf_od['Ano']==2030)&(uf_od['cenario']=='Base')]
+       .rename(columns={'milhoes_ton':'v30'}))
+r50 = (uf_od[(uf_od['Ano']==2050)&(uf_od['cenario']=='Base')]
+       .rename(columns={'milhoes_ton':'v50'}))
+rvar = r30.merge(r50, on=['nome_uf_origem','nome_uf_destino']).copy()
+rvar['delta'] = rvar['v50'] - rvar['v30']
+rvar['Rota'] = rvar['nome_uf_origem'] + ' → ' + rvar['nome_uf_destino']
+rvar = rvar.nlargest(15,'delta').sort_values('delta')
+
+fig = go.Figure(go.Bar(
+    x=rvar['delta'], y=rvar['Rota'], orientation='h',
+    marker_color=GOLD,
+    hovertemplate='%{y}<br>+%{x:.1f} Mi.Ton<extra></extra>'
+))
+fig.update_layout(template='plotly_white', height=460,
+    xaxis_title='Crescimento (Mi.Ton)', yaxis_title='',
+    title='Maior Crescimento de Volume por Rota OD (2030→2050, Base)',
+    margin=dict(l=10,r=10,t=50,b=10))
+fig.show()
+```
+
+---
+
+## Considerações Finais {#sec-conclusoes}
+
+A análise dos dados do PIT evidencia três padrões estruturais relevantes para o planejamento da infraestrutura de transporte no Brasil:
+
+1. **Concentração produtiva:** um número relativamente pequeno de macro-produtos responde pela maior parte do volume projetado, o que orienta a priorização de investimentos por corredor.
+
+2. **Assimetria de fluxo:** a matriz OD estadual revela desequilíbrios entre fluxos de envio e recebimento, com estados produtores concentrando as origens e centros de consumo concentrando os destinos, implicando demandas assimétricas por capacidade modal.
+
+3. **Aceleração no Otimista:** o cenário transformador aponta para taxas de crescimento substancialmente superiores ao Base a partir de 2030, o que reforça a necessidade de reserva de capacidade e antecipação de investimentos nas rotas de maior demanda projetada.
+
+> *Relatório gerado automaticamente a partir do dataset `infra_final.csv.gz` (PIT). Para análises com desagregação em mesorregião, recomenda-se o enriquecimento do dataset com os códigos IBGE dos municípios.*
+
